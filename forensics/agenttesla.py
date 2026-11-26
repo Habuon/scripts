@@ -6,6 +6,10 @@ Agent Tesla / GuLoader-style loader decoder (static, nothing is executed).
               rebuilds the embedded PowerShell (string accumulator + junk-word
               replacements), decodes the char-skip strings (WMI / cmd / powershell
               path) and reports how the PowerShell is launched.
+              Also handles the 2026-11 variant: replace functions whose RegExp
+              is hidden behind eval("...Reg"+"Exp..."), char-skip decoders built
+              on do/while loops, assignments guarded by (X.Architecture == N) &&
+              (...) and extra JScript executed through eval().
     Stage 2 - PowerShell loader:
               finds the key array, decodes int-array strings (subtraction) and
               hex/base64 strings (XOR), removes junk calls, resolves variables
@@ -90,6 +94,27 @@ def prettify_ps(code: str) -> str:
 	return "\n}".join("{\n".join(";\n".join(code.split(";")).split("{")).split("}"))
 
 
+def unpack_rar_python(path: str, target: str) -> bool:
+	"""Best-effort pure-Python RAR extraction (unprotected archives only)."""
+	try:
+		from unrar.cffi import rarfile as _unrar_cffi
+	except ImportError:
+		return False
+	try:
+		archive = _unrar_cffi.RarFile(path)
+		for info in archive.infolist():
+			name = os.path.basename(info.filename.rstrip("\\/").replace("\\", "/"))
+			if not name:
+				continue
+			out_path = os.path.join(target, name)
+			os.makedirs(os.path.dirname(out_path) or target, exist_ok=True)
+			with open(out_path, "wb") as out_file:
+				out_file.write(archive.read(info))
+		return True
+	except Exception:
+		return False
+
+
 def unpack_archive(path: str, out_dir: str, password: str = None) -> list:
 	"""Extracts .rar / .zip without executing anything and returns script files."""
 	with open(path, "rb") as in_file:
@@ -110,13 +135,17 @@ def unpack_archive(path: str, out_dir: str, password: str = None) -> list:
 			["unrar", "x", "-o+", f"-p{password or '-'}", path, target + os.sep],
 			["bsdtar", "-xf", path, "-C", target],
 		]
+		extracted = False
 		for command in commands:
 			if shutil.which(command[0]) is None:
 				continue
 			if subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+				extracted = True
 				break
-		else:
-			raise RuntimeError("No working RAR extractor found (install unar, 7z, unrar or bsdtar)")
+		if not extracted:
+			extracted = unpack_rar_python(path, target)	# pure-Python fallback (no password support)
+		if not extracted:
+			raise RuntimeError("No working RAR extractor found (install unar, 7z, unrar or bsdtar, or pip install unrar-cffi)")
 
 	files = []
 	for root, _, names in os.walk(target):
@@ -383,6 +412,8 @@ class Stage1Dropper:
 		self.functions = {}
 		self.notes = []
 		self.decoded = []	# every value returned by the dropper's decoder functions
+		self.conditional = []	# assignments guarded by (X == N) && (...)
+		self.eval_code = []	# JScript passed to eval() at runtime
 
 	# --- preprocessing -----------------------------------------------------
 	@staticmethod
@@ -438,7 +469,13 @@ class Stage1Dropper:
 		return bodies
 
 	def build_replace_function(self, name: str, params: list, body: str):
-		"""function X(a,b,c){ r = new RegExp(b,'g'); return a.replace(r,c) }"""
+		"""function X(a,b,c){ r = new RegExp(b,'g'); return a.replace(r,c) }
+
+		Tolerates eval-obfuscated construction, e.g.
+		eval("r = new Reg"+"Exp(b,'g')") in the 2026-11 variant.
+		"""
+		# join string-split obfuscation first: Reg"+"Exp( -> RegExp(
+		body = re.sub(r'"\s*\+\s*"|\'\s*\+\s*\'', "", body)
 		regex = re.search(r"RegExp\(\s*(\w+)", body)
 		replace = re.search(r"(\w+)\.replace\(\s*\w+\s*,\s*(\w+)", body)
 		if not regex or not replace or len(params) < 3:
@@ -452,16 +489,31 @@ class Stage1Dropper:
 		return replace_function
 
 	def build_skip_function(self, name: str, params: list, body: str):
-		"""function X(s){ for(var i=START; i<s.length; i+=STEP){ r+=s.substr(i,TAKE) } return r }"""
-		loop = re.search(r"for\s*\(\s*(?:var\s+)?(\w+)\s*=\s*([^;]+);\s*\1\s*<\s*(\w+)\.length\s*;\s*\1\s*(?:\+=\s*([^)]+)|\+\+)\s*\)", body)
-		if not loop or len(params) < 1:
+		"""
+		Char-skip decoder: takes every STEP-th character (TAKE chars each) of the
+		input, starting at START. Detected generically from the .substr/.charAt
+		call on the input parameter plus the index init/step, so it covers both
+		the classic for-loop shape
+		    function X(s){ for(var i=START; i<s.length; i+=STEP){ r+=s.substr(i,TAKE) } return r }
+		and the 2026-11 do/while shape
+		    function X(s){ r=''; i=START; do { c=s.substr(i,TAKE); r+=c; i+=STEP } while(c); return r }
+		"""
+		if len(params) != 1:
 			return None
-		take = re.search(rf"\.(substr|charAt)\(\s*{loop.group(1)}\s*(?:,\s*([^)]+))?\)", body)
-		if not take:
+		take = re.search(rf"{re.escape(params[0])}\s*\.\s*(?:substr|charAt)\s*\(\s*(\w+)\s*(?:,\s*([^),\s]+))?\)", body)
+		if not take or take.group(1) == params[0]:
 			return None
-		locals_code = body[:loop.start()]
-		start_expr, step_expr = loop.group(2), loop.group(4) or "1"
-		take_expr = take.group(2) if take.group(1) == "substr" and take.group(2) else "1"
+		idx = take.group(1)
+		# step: i += EXPR  |  i = i + EXPR  |  i++
+		step_match = re.search(rf"(?:{idx}\s*\+=\s*([^;\n,){{}}]+)|{idx}\s*=\s*{idx}\s*\+\s*([^;\n,){{}}]+)|(?<![\w]){idx}\+\+)", body)
+		if not step_match:
+			return None
+		step_expr = (step_match.group(1) or step_match.group(2) or "1").strip()
+		# init: first plain assignment to the index (for-header or standalone)
+		init_match = re.search(rf"(?:var\s+)?\b{idx}\s*=\s*([^=;\n,][^;\n,]*)", body)
+		start_expr = init_match.group(1).strip() if init_match else "0"
+		take_expr = (take.group(2) or "1").strip()
+		locals_code = body[:take.start()]
 
 		def skip_function(evaluator, args):
 			scope = JsEvaluator(evaluator.functions)
@@ -480,7 +532,7 @@ class Stage1Dropper:
 			self.decoded.append(result)
 			return result
 
-		info(f"Stage 1 char-skip decoder: {name}(start={start_expr.strip()}, step={step_expr.strip()}, take={take_expr.strip()})")
+		info(f"Stage 1 char-skip decoder: {name}(start={start_expr}, step={step_expr}, take={take_expr})")
 		return skip_function
 
 	def detect_functions(self, code: str) -> None:
@@ -532,6 +584,51 @@ class Stage1Dropper:
 			i += 1
 		return "".join(buffer).strip().rstrip(";")
 
+	# --- generated code / conditional assignments (2026-11 variant) --------
+
+	RE_CONDITIONAL_ASSIGN = re.compile(r"^\s*\(\s*([\w$]+(?:\.\w+)*)\s*==\s*([\w$]+)\s*\)\s*&&\s*\(\s*(\w+)\s*=\s*", re.S)
+	RE_EVAL_CALL = re.compile(r"^\s*eval\s*\(\s*(.+?)\s*\)\s*;?\s*$", re.S)
+
+	def handle_conditional(self, statement: str, evaluator) -> bool:
+		"""
+		(COND) && (VAR = EXPR, true): the 2026-11 variant picks e.g. the
+		PowerShell path depending on Win32_Processor.Architecture. The guarded
+		assignment is evaluated and recorded as an alternative value.
+		"""
+		match = self.RE_CONDITIONAL_ASSIGN.match(statement)
+		if not match:
+			return False
+		lhs, rhs, target = match.groups()
+		try:
+			expression = self.first_argument(statement, match.end())
+			value = evaluator.parse_expression(evaluator.tokenize(expression), 0)[0]
+		except Exception:
+			return False
+		rhs_value = evaluator.vars.get(rhs, rhs)
+		self.conditional.append({"variable": target, "condition": f"{lhs} == {rhs_value}", "value": value})
+		if isinstance(value, str) and 0 < len(value) < 300:
+			self.decoded.append(value)
+		return True
+
+	def handle_eval(self, statement: str, evaluator) -> bool:
+		"""eval(CODE): decoded JScript generated at runtime - interpreted safely, statement by statement."""
+		match = self.RE_EVAL_CALL.match(statement)
+		if not match:
+			return False
+		try:
+			code = evaluator.parse_expression(evaluator.tokenize(match.group(1)), 0)[0]
+		except Exception:
+			return False
+		if not isinstance(code, str) or not re.search(r"[;=\n]", code):
+			return False
+		self.eval_code.append(code)
+		for sub_statement in self.split_statements(code):
+			try:
+				evaluator.execute(sub_statement)
+			except Exception:
+				pass
+		return True
+
 	# --- main --------------------------------------------------------------
 	def find_accumulator(self, statements: list, evaluated: dict) -> str:
 		"""
@@ -568,10 +665,11 @@ class Stage1Dropper:
 		evaluator.vars.update({"WScript": "WScript"})
 		sinks = []
 		for statement in statements:
-			try:
-				evaluator.execute(statement)
-			except Exception:
-				pass
+			if not (self.handle_conditional(statement, evaluator) or self.handle_eval(statement, evaluator)):
+				try:
+					evaluator.execute(statement)
+				except Exception:
+					pass
 			for sink, pattern in self.SINK_PATTERNS.items():
 				match = re.search(pattern, statement)
 				if not match:
@@ -589,6 +687,16 @@ class Stage1Dropper:
 		if not isinstance(powershell, str) or not powershell:
 			raise ValueError("Payload could not be rebuilt")
 
+		for entry in self.conditional:
+			value = str(entry["value"])
+			arch = " (Win32_Processor.Architecture: 9 = 64-bit, 0 = 32-bit)" if "Architecture" in entry["condition"] else ""
+			self.notes.append(f"{entry['variable']} = {value if len(value) < 120 else value[:120] + '...'} only when {entry['condition']}{arch}")
+		for code in self.eval_code:
+			self.notes.append(f"eval() executes extra JScript: {code if len(code) < 200 else code[:200] + '...'}")
+			show = re.search(r"(\w+)\.ShowWindow\s*=\s*(\w+)", code)
+			if show and evaluator.vars.get(show.group(2)) == 0:
+				self.notes.append("process startup hides the window (ShowWindow = 0)")
+
 		decoded_strings = list(dict.fromkeys(v for v in self.decoded if isinstance(v, str) and 0 < len(v) < 300))
 		if any("syswow64" in v.lower() for v in decoded_strings) and any("system32" in v.lower() for v in decoded_strings):
 			self.notes.append("PowerShell path depends on Win32_Processor.AddressWidth: 32-bit -> System32, 64-bit -> SysWOW64 (forces 32-bit PowerShell)")
@@ -603,6 +711,8 @@ class Stage1Dropper:
 			"stage2_length": len(powershell),
 			"launch_chain": [{"sink": s, "value": v} for s, v in sinks],
 			"decoded_strings": decoded_strings,
+			"conditional_values": self.conditional,
+			"eval_code": self.eval_code,
 			"notes": self.notes,
 		}
 
